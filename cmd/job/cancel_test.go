@@ -84,7 +84,7 @@ func (m *mockKubeClient) DeleteJobSet(namespace string, name string) error {
 	return m.err
 }
 
-func (m *mockKubeClient) ListResources(gvr schema.GroupVersionResource, namespace, labelSelector string) ([]unstructured.Unstructured, error) {
+func (m *mockKubeClient) ListResources(gvr schema.GroupVersionResource, namespace, labelSelector, fieldSelector string) ([]unstructured.Unstructured, error) {
 	return nil, m.err
 }
 
@@ -94,6 +94,14 @@ func (m *mockKubeClient) GetResource(gvr schema.GroupVersionResource, namespace,
 
 func (m *mockKubeClient) DeleteResource(gvr schema.GroupVersionResource, namespace, name string, pre *metav1.Preconditions) error {
 	return m.err
+}
+
+func (m *mockKubeClient) ApplyResource(gvr schema.GroupVersionResource, namespace string, obj *unstructured.Unstructured) error {
+	return m.err
+}
+
+func (m *mockKubeClient) ResolveGVR(gvk schema.GroupVersionKind) (schema.GroupVersionResource, bool, error) {
+	return schema.GroupVersionResource{}, false, m.err
 }
 
 func (m *mockKubeClient) ListJobSets(namespace string, labelSelector string) ([]orchestrator.JobStatus, error) {

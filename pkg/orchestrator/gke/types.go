@@ -19,8 +19,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"hpc-toolkit/pkg/config"
-	"hpc-toolkit/pkg/orchestrator"
-	"hpc-toolkit/pkg/shell"
+	"hpc-toolkit/pkg/orchestrator/k8s"
 	"net/http"
 	"strings"
 	"sync"
@@ -30,123 +29,25 @@ import (
 	crm "google.golang.org/api/cloudresourcemanager/v1"
 	compute "google.golang.org/api/compute/v1"
 	iamapi "google.golang.org/api/iam/v1"
+	"google.golang.org/api/option"
 	gcs "google.golang.org/api/storage/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
-	"k8s.io/apimachinery/pkg/runtime/schema"
-	"k8s.io/client-go/dynamic"
 )
 
 const (
 	// tpuTopologyLabel is the GKE label for TPU topology.
-	tpuTopologyLabel = "cloud.google.com/gke-tpu-topology"
+	tpuTopologyLabel = k8s.GKETPUTopologyLabel
+	// tpuSliceLabelPrefix and tpuPartitionLabelPrefix identify GKE TPU slice and TPU 7x partition topology labels.
+	tpuSliceLabelPrefix     = "cloud.google.com/gke-tpu-slice-"
+	tpuPartitionLabelPrefix = "cloud.google.com/gke-tpu-partition-"
 	// nodePoolLabel is the GKE label for the node pool name.
-	nodePoolLabel = "cloud.google.com/gke-nodepool"
+	nodePoolLabel = k8s.GKENodePoolLabel
+	// placementPolicyNameLabel selects nodes carrying a named GCE compact placement or workload policy.
+	placementPolicyNameLabel = "cloud.google.com/placement-policy-name"
+	// placementGroupLabel is the GKE-managed compact placement group identifier used by NAP.
+	placementGroupLabel = "cloud.google.com/gke-placement-group"
 	// multitierCheckpointCSIDriver is the CSI driver for Multi-Tier Checkpointing (MTC).
 	multitierCheckpointCSIDriver = "multitier-checkpoint.csi.storage.gke.io"
 )
-
-// checkpointConfigurationGVR defines the GroupVersionResource for GKE CheckpointConfiguration resources.
-var checkpointConfigurationGVR = schema.GroupVersionResource{
-	Group:    "checkpointing.gke.io",
-	Version:  "v1",
-	Resource: "checkpointconfigurations",
-}
-
-// namespaceGVR defines the GroupVersionResource for core Kubernetes Namespace resources.
-var namespaceGVR = schema.GroupVersionResource{
-	Group:    "",
-	Version:  "v1",
-	Resource: "namespaces",
-}
-
-// serviceAccountGVR defines the GroupVersionResource for core Kubernetes ServiceAccount resources.
-var serviceAccountGVR = schema.GroupVersionResource{
-	Group:    "",
-	Version:  "v1",
-	Resource: "serviceaccounts",
-}
-
-// jobSetGVR defines the GroupVersionResource for JobSet resources.
-var jobSetGVR = schema.GroupVersionResource{
-	Group:    "jobset.x-k8s.io",
-	Version:  "v1alpha2",
-	Resource: "jobsets",
-}
-
-// podGVR defines the GroupVersionResource for core Kubernetes Pod resources.
-var podGVR = schema.GroupVersionResource{
-	Group:    "",
-	Version:  "v1",
-	Resource: "pods",
-}
-
-// daemonsetGVR defines the GroupVersionResource for apps/v1 DaemonSet resources.
-var daemonsetGVR = schema.GroupVersionResource{
-	Group:    "apps",
-	Version:  "v1",
-	Resource: "daemonsets",
-}
-
-var jobGVR = schema.GroupVersionResource{
-	Group:    "batch",
-	Version:  "v1",
-	Resource: "jobs",
-}
-
-var cronJobGVR = schema.GroupVersionResource{
-	Group:    "batch",
-	Version:  "v1",
-	Resource: "cronjobs",
-}
-
-var deploymentGVR = schema.GroupVersionResource{
-	Group:    "apps",
-	Version:  "v1",
-	Resource: "deployments",
-}
-
-var statefulSetGVR = schema.GroupVersionResource{
-	Group:    "apps",
-	Version:  "v1",
-	Resource: "statefulsets",
-}
-
-var pvcGVR = schema.GroupVersionResource{
-	Group:    "",
-	Version:  "v1",
-	Resource: "persistentvolumeclaims",
-}
-
-var pvGVR = schema.GroupVersionResource{
-	Group:    "",
-	Version:  "v1",
-	Resource: "persistentvolumes",
-}
-
-// HTTPClient abstracts HTTP GET calls for testability and thread safety.
-type HTTPClient interface {
-	Get(url string) (*http.Response, error)
-}
-
-type Executor interface {
-	ExecuteCommand(name string, args ...string) shell.CommandResult
-	ExecuteCommandWithTimeout(timeout time.Duration, name string, args ...string) shell.CommandResult
-	ExecuteCommandStream(name string, args ...string) error
-}
-
-// KubeClient defines the interface for specific Kubernetes API operations needed by the orchestrator.
-type KubeClient interface {
-	ListWorkloads(namespace string, workloadName string) ([]string, error)
-	DeleteJobSet(namespace string, name string) error
-	ListJobSets(namespace string, labelSelector string) ([]orchestrator.JobStatus, error)
-	GetCurrentNamespace(clusterName, location, projectID string) (string, error)
-	// An empty namespace means cluster-scoped.
-	ListResources(gvr schema.GroupVersionResource, namespace, labelSelector string) ([]unstructured.Unstructured, error)
-	GetResource(gvr schema.GroupVersionResource, namespace, name string) (*unstructured.Unstructured, error)
-	// A nil pre deletes unconditionally.
-	DeleteResource(gvr schema.GroupVersionResource, namespace, name string, pre *metav1.Preconditions) error
-}
 
 type MachineTypeClient interface {
 	GetMachineType(project, zone, machineType string) (*compute.MachineType, error)
@@ -158,44 +59,88 @@ func (c DefaultMachineTypeClient) GetMachineType(project, zone, machineType stri
 	return config.GetMachineType(project, zone, machineType)
 }
 
-// DefaultKubeClient implements KubeClient using the actual dynamic client.
-type DefaultKubeClient struct {
-	dynClient dynamic.Interface
+// gkeSchedulingOptions extends k8s.SchedulingOptions with GKE-specific placement and NAP settings.
+type gkeSchedulingOptions struct {
+	k8s.SchedulingOptions
+	PlacementPolicy   string
+	IsNAP             bool
+	ClusterNAPEnabled bool
 }
 
-type DefaultExecutor struct{}
+// MachineAcceleratorCap describes an accelerator type and count attached to a GCE machine type.
+type MachineAcceleratorCap struct {
+	Count int    `json:"guestAcceleratorCount"`
+	Type  string `json:"guestAcceleratorType"`
+}
 
-type GKEOrchestrator struct {
-	executor                    Executor
-	projectID                   string
-	clusterZones                []string
-	nodePoolSAs                 []string
+// MachineTypeCap holds GCE machine type capacity metadata resolved from Compute Engine.
+type MachineTypeCap struct {
+	Accelerators []MachineAcceleratorCap `json:"accelerators"`
+	GuestCpus    int                     `json:"guestCpus"`
+	MemoryMb     int                     `json:"memoryMb"`
+}
+
+// cachedTopology stores a resolved topology and whether dynamic slicing was active for that lookup.
+type cachedTopology struct {
+	topology         string
+	isDynamicSlicing bool
+}
+
+// resourcePolicyCacheEntry records a terminal resource-policy lookup result for the submission session.
+// A zero-value entry represents a confirmed 404 NotFound; a non-nil err caches ErrResourcePolicyPermissionDenied.
+type resourcePolicyCacheEntry struct {
+	policy *GCEWorkloadPolicy
+	err    error
+}
+
+// submissionSession holds per-submission transient state reset at the start of every SubmitJob call.
+// Keeping these fields isolated ensures reused GKEOrchestrator instances never leak stale inventory,
+// add-on decisions, slicing flags, or cluster-scoped caches across submissions.
+type submissionSession struct {
 	capacity                    ClusterCapacity
-	clusterDesc                 gkeCluster
-	dynClient                   dynamic.Interface
-	kubeClient                  KubeClient
-	namespace                   string
-	machineTypeClient           MachineTypeClient
 	acceleratorToMachineType    map[string]string
-	machineCapCache             map[string]MachineTypeCap
 	resolvedHeadNodePool        string
 	machineTypeToThreadsPerCore map[string]string
-	napEnabled                  bool
-	napLimits                   map[string]int64
+	capacityResolved            bool
+	capacityLocation            string
 	dynamicSlicingCache         map[string]bool
 	staticSlicingCache          map[string]bool
-	topologyCache               map[string]string
-	resourcePolicyCache         map[string]*GCEWorkloadPolicy
+	topologyCache               map[string]cachedTopology
+	discoveredTopologiesCache   map[string]map[string]bool
+	resourcePolicyCache         map[string]resourcePolicyCacheEntry
 	slicingTopologiesChecked    bool
 	slicingTopologiesDetected   bool
-	gkeCustomTemplatesPath      string
-	httpClient                  HTTPClient
-	httpOnce                    sync.Once
-	// kubeconfigLoader reads the merged kubeconfig. nil means the default
-	// client-go loading rules (KUBECONFIG env or ~/.kube/config).
-	kubeconfigLoader kubeconfigLoader
-	// kubeContext is the context set by configureKubectl; all kubectl and dynamic-client calls use it.
-	kubeContext string
+	sliceAdmissionCheckChecked  bool
+	sliceAdmissionCheckDetected bool
+	// sliceAdmissionChecks maps each accelerator.gke.io/slice AdmissionCheck name to whether Active=True.
+	sliceAdmissionChecks map[string]bool
+}
+
+func newSubmissionSession() submissionSession {
+	return submissionSession{
+		acceleratorToMachineType:  make(map[string]string),
+		dynamicSlicingCache:       make(map[string]bool),
+		staticSlicingCache:        make(map[string]bool),
+		topologyCache:             make(map[string]cachedTopology),
+		discoveredTopologiesCache: make(map[string]map[string]bool),
+		resourcePolicyCache:       make(map[string]resourcePolicyCacheEntry),
+	}
+}
+
+type GKEOrchestrator struct {
+	client            *k8s.Client
+	projectID         string
+	clusterZones      []string
+	clusterDesc       gkeCluster
+	machineTypeClient MachineTypeClient
+	machineCapMu      sync.RWMutex
+	machineCapCache   map[string]MachineTypeCap
+	napEnabled        bool
+	napLimits         map[string]int64
+	submissionSession
+	preflightClient         storagePreflightClient
+	clusterDescriber        gkeClusterDescriber
+	resourcePolicyDescriber gceResourcePolicyDescriber
 }
 
 // Types for GetClusterInfo unmarshaling
@@ -216,95 +161,29 @@ type gkeClusterDescribe struct {
 
 func (c gkeClusterDescribe) String() string {
 	var sb strings.Builder
-	sb.WriteString(fmt.Sprintf("Cluster Resource Summary for: %s\n", c.Name))
-	sb.WriteString(fmt.Sprintf("Location: %s\n", c.Location))
+	fmt.Fprintf(&sb, "Cluster Resource Summary for: %s\n", c.Name)
+	fmt.Fprintf(&sb, "Location: %s\n", c.Location)
 	sb.WriteString("------------------------------------------\n")
 	for _, np := range c.NodePools {
-		sb.WriteString(fmt.Sprintf("NodePool: %s\n", np.Name))
-		sb.WriteString(fmt.Sprintf("  MachineType: %s\n", np.Config.MachineType))
+		fmt.Fprintf(&sb, "NodePool: %s\n", np.Name)
+		fmt.Fprintf(&sb, "  MachineType: %s\n", np.Config.MachineType)
 		if np.Count > 0 {
-			sb.WriteString(fmt.Sprintf("  Count: %d\n", np.Count))
+			fmt.Fprintf(&sb, "  Count: %d\n", np.Count)
 		}
-		sb.WriteString(fmt.Sprintf("  Status: %s\n", np.Status))
+		fmt.Fprintf(&sb, "  Status: %s\n", np.Status)
 		sb.WriteString("\n")
 	}
 	return sb.String()
 }
 
-// Types for ListVolumes unmarshaling
-type gkePVC struct {
-	Metadata struct {
-		Name   string            `json:"name"`
-		Labels map[string]string `json:"labels"`
-	} `json:"metadata"`
-	Spec struct {
-		StorageClassName *string `json:"storageClassName"`
-	} `json:"spec"`
-}
-
-type gkePVCList struct {
-	Items []gkePVC `json:"items"`
-}
-
-type JobProfile struct {
-	IsCPUMachine  bool
-	CapacityCount int
-}
-
-type ManifestOptions struct {
-	WorkloadName                  string
-	FullImageName                 string
-	CommandToRun                  string
-	ComputeType                   string
-	MachineType                   string
-	ResourcesString               string
-	ProjectID                     string
-	ClusterName                   string
-	ClusterLocation               string
-	KueueQueueName                string
-	NumSlices                     int
-	NodesPerSlice                 int
-	ParallelContainers            int
-	MaxRestarts                   int
-	TtlSecondsAfterFinished       int
-	TerminationGracePeriodSeconds int
-	NodeSelector                  string
-	Affinity                      string
-	PodFailurePolicy              string
-	ImagePullSecrets              string
-	ServiceAccountName            string
-	TopologyAnnotation            string
-	Topology                      string
-	PathwaysInstanceType          string
-	SchedulerName                 string
-	SchedulingGates               string
-	Tolerations                   string
-	AwaitJobCompletion            bool
-	PriorityClassName             string
-	VolumesYAML                   string
-	VolumeMountsYAML              string
-	GCSFuseEnabled                bool
-	IsDynamicSlicing              bool
-	IsStaticSlicing               bool
-	IsCPUMachine                  bool
-	Pathways                      orchestrator.PathwaysJobDefinition
-	IsPathwaysJob                 bool
-	GKEMTCEnabled                 bool
-	GKEMTCRamdiskDirectory        string
-	MLDiagnosticsEnabled          bool
-	Verbose                       bool
-	Env                           map[string]string
-	AdditionalManifests           []string
-}
-
-// StorageManager handles parsing and validation of storage mounts.
-type StorageManager struct {
-	orchestrator    *GKEOrchestrator
+// gkeCloudMounts serves Filestore and Cloud Storage FUSE mounts on GKE. instancesCache keeps the Filestore
+// instance list for the StorageManager's lifetime; getFilestoreIP and filestoreClient, when set, replace the
+// Filestore API lookup.
+type gkeCloudMounts struct {
+	g               *GKEOrchestrator
 	getFilestoreIP  func(ctx context.Context, projectID, location, nameOrIP string, isIP bool) (string, string, int64, error)
 	filestoreClient filestoreClient
 	instancesCache  []*filestorepb.Instance
-	preflightClient storagePreflightClient
-	now             func() time.Time // stamps last-claimed-at; nil means time.Now
 }
 
 type storagePreflightClient interface {
@@ -317,8 +196,8 @@ type storagePreflightClient interface {
 
 type gcpPreflightClient struct {
 	storage *gcs.Service
-	iam     *iamapi.Service
-	crm     *crm.Service
+	iam     func() (*iamapi.Service, error)
+	crm     func() (*crm.Service, error)
 }
 
 type iamBinding struct {
@@ -328,9 +207,10 @@ type iamBinding struct {
 
 // DataLocations is set only for custom dual-region buckets.
 type bucketLocation struct {
-	Location      string
-	LocationType  string
-	DataLocations []string
+	Location              string
+	LocationType          string
+	DataLocations         []string
+	HierarchicalNamespace bool
 }
 
 type profileMount struct {
@@ -346,42 +226,7 @@ type roleResolver struct {
 	unreadable map[string]bool
 }
 
-// parsedMount is the normalized form of a single --mount string.
-type parsedMount struct {
-	Src        string
-	Dest       string
-	Options    string
-	Profile    string
-	SubPath    string
-	Attributes map[string]string
-	ReadOnly   bool
-}
-
-// mountSegments holds the optional segments parsed off a --mount string.
-type mountSegments struct {
-	RawProfile string
-	ProfileSet bool
-}
-
-// mountBuildState maps generated PV name -> Pod volume name to de-duplicate gateways within a job.
-type mountBuildState struct {
-	gatewayVolumeNames map[string]string
-}
-
-// MountInfo represents parsed volume mount options
-type MountInfo struct {
-	Name                string
-	Source              string
-	MountPath           string
-	Type                string
-	ReadOnly            bool
-	Options             string
-	SubPath             string
-	NeedsGCSFuseSidecar bool
-	Attributes          map[string]string
-}
-
-type GCSFusePVPVCTemplateParams struct {
+type gcsFusePVPVCTemplateParams struct {
 	PVName           string
 	PVCName          string
 	Namespace        string
@@ -390,36 +235,7 @@ type GCSFusePVPVCTemplateParams struct {
 	VolumeHandle     string
 	MountOptions     []string
 	VolumeAttributes map[string]string
-	ManagedByLabel   string
-	ManagedByValue   string
-	StorageTypeLabel string
-	StorageType      string
-
-	LastClaimedAtAnnotation string
-	LastClaimedAt           string
-	LastClaimedByAnnotation string
-	LastClaimedBy           string
-}
-
-type existingGatewayPV struct {
-	Metadata struct {
-		Labels            map[string]string `yaml:"labels"`
-		DeletionTimestamp string            `yaml:"deletionTimestamp"`
-	} `yaml:"metadata"`
-	Spec struct {
-		StorageClassName string   `yaml:"storageClassName"`
-		MountOptions     []string `yaml:"mountOptions"`
-		Capacity         struct {
-			Storage string `yaml:"storage"`
-		} `yaml:"capacity"`
-		CSI *struct {
-			VolumeHandle     string            `yaml:"volumeHandle"`
-			VolumeAttributes map[string]string `yaml:"volumeAttributes"`
-		} `yaml:"csi"`
-	} `yaml:"spec"`
-	Status struct {
-		Phase string `yaml:"phase"`
-	} `yaml:"status"`
+	k8s.GatewayMetadataParams
 }
 
 type FlavorCapacity struct {
@@ -438,7 +254,7 @@ type ClusterCapacity struct {
 	Flavors  map[string]FlavorCapacity
 }
 
-// Types for initializeJobSubmission unmarshaling
+// Types for GKE Container v1 cluster metadata JSON (in-process REST API and gcloud fallback).
 
 type gkeAccelerator struct {
 	AcceleratorCount json.Number `json:"acceleratorCount"`
@@ -455,13 +271,20 @@ type gkeTaint struct {
 	Effect string `json:"effect"`
 }
 
+type gkeReservationAffinity struct {
+	ConsumeReservationType string   `json:"consumeReservationType,omitempty"`
+	Key                    string   `json:"key,omitempty"`
+	Values                 []string `json:"values,omitempty"`
+}
+
 type gkeNodePoolConfig struct {
-	ServiceAccount          string                      `json:"serviceAccount"`
 	MachineType             string                      `json:"machineType"`
 	Accelerators            []gkeAccelerator            `json:"accelerators"`
 	AdvancedMachineFeatures *gkeAdvancedMachineFeatures `json:"advancedMachineFeatures,omitempty"`
 	Taints                  []gkeTaint                  `json:"taints"`
 	Labels                  map[string]string           `json:"labels,omitempty"`
+	Spot                    bool                        `json:"spot,omitempty"`
+	ReservationAffinity     *gkeReservationAffinity     `json:"reservationAffinity,omitempty"`
 }
 
 type gkeAutoscaling struct {
@@ -504,6 +327,7 @@ type gkeResourceLimit struct {
 type gkeClusterAutoscaling struct {
 	EnableNodeAutoprovisioning bool               `json:"enableNodeAutoprovisioning"`
 	ResourceLimits             []gkeResourceLimit `json:"resourceLimits"`
+	AutoprovisioningLocations  []string           `json:"autoprovisioningLocations,omitempty"`
 }
 
 type gkeCluster struct {
@@ -512,7 +336,7 @@ type gkeCluster struct {
 	Autoscaling                 gkeClusterAutoscaling        `json:"autoscaling"`
 	ControlPlaneEndpointsConfig *controlPlaneEndpointsConfig `json:"controlPlaneEndpointsConfig,omitempty"`
 	AddonsConfig                *gkeAddonsConfig             `json:"addonsConfig,omitempty"`
-	// Endpoint is the legacy top-level control-plane IP (public, or private for private clusters).
+	// Endpoint is the legacy top-level control-plane endpoint (IP, or DNS host when IP endpoints are disabled).
 	Endpoint             string                   `json:"endpoint,omitempty"`
 	MasterAuth           *gkeMasterAuth           `json:"masterAuth,omitempty"`
 	PrivateClusterConfig *gkePrivateClusterConfig `json:"privateClusterConfig,omitempty"`
@@ -530,9 +354,14 @@ type gkePrivateClusterConfig struct {
 
 type gkeAddonsConfig struct {
 	HighScaleCheckpointingConfig *gkeHighScaleCheckpointingConfig `json:"highScaleCheckpointingConfig,omitempty"`
+	SliceControllerConfig        *gkeSliceControllerConfig        `json:"sliceControllerConfig,omitempty"`
 }
 
 type gkeHighScaleCheckpointingConfig struct {
+	Enabled bool `json:"enabled"`
+}
+
+type gkeSliceControllerConfig struct {
 	Enabled bool `json:"enabled"`
 }
 
@@ -542,6 +371,7 @@ type controlPlaneEndpointsConfig struct {
 }
 
 type ipEndpointsConfig struct {
+	Enabled              *bool  `json:"enabled,omitempty"`
 	EnablePublicEndpoint bool   `json:"enablePublicEndpoint,omitempty"`
 	PublicEndpoint       string `json:"publicEndpoint,omitempty"`
 	PrivateEndpoint      string `json:"privateEndpoint,omitempty"`
@@ -550,151 +380,6 @@ type ipEndpointsConfig struct {
 type dnsEndpointConfig struct {
 	AllowExternalTraffic bool   `json:"allowExternalTraffic,omitempty"`
 	Endpoint             string `json:"endpoint,omitempty"`
-}
-
-// Types for JobSet status unmarshaling
-
-type JobSetCondition struct {
-	Type               string `json:"type"`
-	Status             string `json:"status"`
-	LastTransitionTime string `json:"lastTransitionTime"`
-}
-
-type JobSetStatus struct {
-	Spec struct {
-		Suspend bool `json:"suspend"`
-	} `json:"spec"`
-	Status struct {
-		Conditions []JobSetCondition `json:"conditions"`
-	} `json:"status"`
-}
-
-type ContainerData struct {
-	Name          string
-	ResourcesYAML string
-}
-
-// EnvVar represents a custom environment variable key-value pair.
-type EnvVar struct {
-	// Name is the environment variable key.
-	Name string
-	// Value is the environment variable value.
-	Value string
-}
-
-type jobSetTemplateData struct {
-	WorkloadName                  string
-	ClusterName                   string
-	Containers                    []ContainerData
-	ProjectID                     string
-	KueueQueueName                string
-	TtlSecondsAfterFinished       int
-	TerminationGracePeriodSeconds int
-	MaxRestarts                   int
-	NumSlices                     int
-	NodesPerSlice                 int
-	WorkerBackoffLimit            int
-	PathwaysInstanceType          string
-	CommandToRun                  string
-	ResourcesString               string
-	ProxyArgsList                 []string
-	ServerArgsList                []string
-	WorkerArgsList                []string
-	FullImageName                 string
-	Command                       []string
-	ResourcesYAML                 string
-	AcceleratorTypeLabel          string
-	NodeSelector                  string
-	Affinity                      string
-	PodFailurePolicy              string
-	ImagePullSecrets              string
-	ServiceAccountName            string
-	TopologyAnnotation            string
-	SchedulerName                 string
-	SchedulingGates               string
-	Tolerations                   string
-	PriorityClassName             string
-	VolumesYAML                   string
-	VolumeMountsYAML              string
-	GCSFuseEnabled                bool
-	HostNetworkEnabled            bool
-	Pathways                      orchestrator.PathwaysJobDefinition
-	ExclusiveTopologyAnnotation   string
-	Verbose                       bool
-	Env                           []EnvVar
-	PathwaysProxyEnv              []EnvVar
-	PathwaysServerEnv             []EnvVar
-	PathwaysWorkerEnv             []EnvVar
-	IsTPU                         bool
-	IsGPU                         bool
-	GKEMTCEnabled                 bool
-	GKEMTCRamdiskDirectory        string
-	MLDiagnosticsEnabled          bool
-}
-
-// Types for parsing kubectl get nodes -o json
-
-type kubernetesNodeList struct {
-	Items []kubernetesNode `json:"items"`
-}
-
-type kubernetesNode struct {
-	Metadata kubernetesNodeMetadata `json:"metadata"`
-	Status   kubernetesNodeStatus   `json:"status"`
-}
-
-type kubernetesNodeMetadata struct {
-	Name   string            `json:"name"`
-	Labels map[string]string `json:"labels"`
-}
-
-type kubernetesNodeStatus struct {
-	Conditions []kubernetesNodeCondition `json:"conditions"`
-}
-
-type kubernetesNodeCondition struct {
-	Type   string `json:"type"`
-	Status string `json:"status"`
-}
-
-type kueueWorkloadCondition struct {
-	Type               string `json:"type"`
-	Status             string `json:"status"`
-	Message            string `json:"message"`
-	LastTransitionTime string `json:"lastTransitionTime"`
-}
-
-type kueueWorkloadPodSet struct {
-	Count int `json:"count"`
-}
-
-type kueueWorkloadOwnerRef struct {
-	Kind string `json:"kind"`
-	Name string `json:"name"`
-}
-
-type kueueWorkload struct {
-	Metadata struct {
-		Name              string                  `json:"name"`
-		Namespace         string                  `json:"namespace"`
-		CreationTimestamp string                  `json:"creationTimestamp"`
-		OwnerReferences   []kueueWorkloadOwnerRef `json:"ownerReferences"`
-	} `json:"metadata"`
-	Spec struct {
-		PriorityClassName string                `json:"priorityClassName"`
-		PodSets           []kueueWorkloadPodSet `json:"podSets"`
-	} `json:"spec"`
-	Status struct {
-		Admission *struct {
-			PodSetAssignments []kueueWorkloadPodSet `json:"podSetAssignments"`
-		} `json:"admission"`
-		ReclaimablePods []kueueWorkloadPodSet    `json:"reclaimablePods"`
-		Conditions      []kueueWorkloadCondition `json:"conditions"`
-	} `json:"status"`
-}
-
-type kueueWorkloadList struct {
-	Items []kueueWorkload `json:"items"`
 }
 
 // parsedReservation holds the extracted components of a GCE reservation URI/path.
@@ -713,7 +398,7 @@ type parsedResourcePolicy struct {
 	Name    string
 }
 
-// reservationListItem represents an entry in the JSON response from gcloud compute reservations list.
+// reservationListItem represents the JSON response from gcloud compute reservations describe/list.
 type reservationListItem struct {
 	Zone                string `json:"zone"`
 	SpecificReservation struct {
@@ -723,7 +408,7 @@ type reservationListItem struct {
 	} `json:"specificReservation"`
 }
 
-// gceResourcePolicyRaw represents the raw JSON output from gcloud compute resource-policies describe.
+// gceResourcePolicyRaw represents the raw JSON response from the Compute v1 REST API or gcloud compute resource-policies describe.
 type gceResourcePolicyRaw struct {
 	Name           string `json:"name"`
 	Region         string `json:"region"`
@@ -734,25 +419,6 @@ type gceResourcePolicyRaw struct {
 	} `json:"workloadPolicy"`
 }
 
-// extractURIPart returns the path segment immediately following the given key segment in a slash-delimited URI or URL.
-// Comparison is case-insensitive.
-// E.g., extractURIPart("projects/p/regions/r/resourcePolicies/name", "regions") -> "r"
-func extractURIPart(uri, key string) string {
-	uri = strings.TrimSuffix(strings.TrimSpace(uri), "/")
-	for {
-		part, rest, found := strings.Cut(uri, "/")
-		if strings.EqualFold(part, key) {
-			val, _, _ := strings.Cut(rest, "/")
-			return val
-		}
-		if !found {
-			break
-		}
-		uri = rest
-	}
-	return ""
-}
-
 // isPermissionDenied returns true if the error text indicates a GCP IAM permission denial (403).
 func isPermissionDenied(errStr string) bool {
 	lower := strings.ToLower(errStr)
@@ -760,4 +426,162 @@ func isPermissionDenied(errStr string) bool {
 		strings.Contains(lower, "permission_denied") ||
 		strings.Contains(lower, "required 'compute.") ||
 		(strings.Contains(lower, "403") && strings.Contains(lower, "forbidden"))
+}
+
+// spsInstanceSummary is what `gcluster job inspect --name <instance> --filter=pathways-sps` writes.
+type spsInstanceSummary struct {
+	Name          string
+	Namespace     string
+	Status        string
+	InstanceType  string // pathways-rm --instance_type, e.g. tpuv6e:2x4
+	InstanceCount int    // pathways-rm --instance_count
+	ReadySlices   string // e.g. "1/1"; empty until pathways-rm logs or JobSet status reports ready slices
+	ServerImage   string
+	SidecarImage  string // empty when the workers run no colocated Python sidecar
+	SidecarName   string // sidecar container name on worker pods
+	SidecarPython string // from running sidecar container or image tag
+	SidecarJAX    string // from running sidecar container or image tag
+}
+
+// spsInstance is what an SPS client needs to know about the instance it runs on.
+type spsInstance struct {
+	Name           string
+	Endpoint       string
+	KueueQueueName string
+	HeadNodePool   string
+	ServerImage    string
+	ProxyImage     string
+	GCSLocation    string
+	InstanceType   string
+	InstanceCount  int
+	HasSidecar     bool
+}
+
+type spsContainerView struct {
+	Name  string   `json:"name"`
+	Image string   `json:"image"`
+	Args  []string `json:"args"`
+}
+
+type spsPodSpecView struct {
+	NodeSelector   map[string]string  `json:"nodeSelector"`
+	InitContainers []spsContainerView `json:"initContainers"`
+	Containers     []spsContainerView `json:"containers"`
+}
+
+type spsJobSetView struct {
+	Metadata struct {
+		Labels map[string]string `json:"labels"`
+	} `json:"metadata"`
+	Spec struct {
+		Suspend        bool `json:"suspend"`
+		ReplicatedJobs []struct {
+			Name     string `json:"name"`
+			Replicas int    `json:"replicas"`
+			Template struct {
+				Spec struct {
+					Template struct {
+						Spec spsPodSpecView `json:"spec"`
+					} `json:"template"`
+				} `json:"spec"`
+			} `json:"template"`
+		} `json:"replicatedJobs"`
+	} `json:"spec"`
+	Status struct {
+		TerminalState string `json:"terminalState"`
+		Conditions    []struct {
+			Type   string `json:"type"`
+			Status string `json:"status"`
+		} `json:"conditions"`
+		ReplicatedJobsStatus []struct {
+			Name  string `json:"name"`
+			Ready int    `json:"ready"`
+		} `json:"replicatedJobsStatus"`
+	} `json:"status"`
+}
+
+// endpointMode identifies which control-plane endpoint a kubeconfig cluster entry targets.
+type endpointMode int
+
+const (
+	endpointModeUnknown endpointMode = iota
+	endpointModeIP                   // public/private IP; subject to authorized networks
+	endpointModeDNS                  // *.gke.goog; IAM-gated, bypasses authorized networks
+)
+
+// kubeContextCheck is the static verdict on an existing kubeconfig context.
+type kubeContextCheck struct {
+	contextName string
+	mode        endpointMode
+	reason      string // non-empty when the context must not be reused
+}
+
+type kubectlServerVersion struct {
+	GitVersion string `json:"gitVersion"`
+}
+
+type kubectlVersionOutput struct {
+	ServerVersion *kubectlServerVersion `json:"serverVersion"`
+}
+
+type cpuResourceGroupMatch struct {
+	rg            map[string]any
+	flavors       []any
+	firstAccelIdx int
+}
+
+// googleRESTSpec describes endpoint, scope, and response-size settings for an in-process Google REST API client.
+type googleRESTSpec struct {
+	apiService          string
+	apiLabel            string
+	endpointTemplate    string
+	defaultUniverse     string
+	mtlsEndpoint        string
+	endpointOverrideEnv string
+	pathPrefix          string
+	scope               string
+	maxResponseBytes    int64
+}
+
+// googleRESTClient caches a lazily initialized ADC HTTP client and endpoint for a single googleRESTSpec.
+type googleRESTClient struct {
+	mu              sync.Mutex
+	httpClient      *http.Client
+	endpoint        string
+	getenv          func(string) string
+	gcloudConfigDir func() string
+	extraOpts       []option.ClientOption
+	retrySleep      func(context.Context, time.Duration) error
+}
+
+// gkeClusterDescriber fetches raw GKE Cluster JSON from the Container API.
+type gkeClusterDescriber interface {
+	DescribeCluster(ctx context.Context, projectID, location, clusterName string) ([]byte, error)
+}
+
+// defaultGKEClusterDescriber queries the GKE Container v1 REST API directly via ADC.
+type defaultGKEClusterDescriber struct {
+	googleRESTClient
+}
+
+// gceResourcePolicyDescriber fetches raw GCE ResourcePolicy JSON from the Compute API.
+type gceResourcePolicyDescriber interface {
+	DescribeResourcePolicy(ctx context.Context, projectID, region, policyName string) ([]byte, error)
+}
+
+// defaultGCEResourcePolicyDescriber queries the GCE Compute v1 REST API directly via ADC.
+type defaultGCEResourcePolicyDescriber struct {
+	googleRESTClient
+}
+
+// clusterQueueACEntry represents a single AdmissionCheck binding on a Kueue ClusterQueue.
+type clusterQueueACEntry struct {
+	name      string
+	onFlavors []string
+}
+
+// gkeAPIStatusError captures a non-2xx HTTP response from an in-process Google Cloud REST API.
+type gkeAPIStatusError struct {
+	StatusCode int
+	Message    string
 }

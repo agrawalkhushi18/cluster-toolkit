@@ -53,10 +53,14 @@ EOT
 
   # Content hash over everything staged into the control bucket. Clusters pull
   # their bootstrap/ansible files from the bucket at boot, so the staged copy
-  # must be re-uploaded whenever any source file changes.
-  gcs_bucket_root  = "${path.module}/../infrastructure_files/gcs_bucket"
-  gcs_bucket_files = fileset(local.gcs_bucket_root, "**")
-  gcs_bucket_hash  = sha256(join(",", [for f in local.gcs_bucket_files : filesha256("${local.gcs_bucket_root}/${f}")]))
+  # must be re-uploaded whenever any source file changes. Local build artifacts
+  # (__pycache__, .DS_Store) are excluded here and from the upload below.
+  gcs_bucket_root = "${path.module}/../infrastructure_files/gcs_bucket"
+  gcs_bucket_files = [
+    for f in fileset(local.gcs_bucket_root, "**") : f
+    if !can(regex("(^|/)(__pycache__|\\.DS_Store)(/|$)", f))
+  ]
+  gcs_bucket_hash = sha256(join(",", [for f in local.gcs_bucket_files : filesha256("${local.gcs_bucket_root}/${f}")]))
 }
 
 
@@ -100,7 +104,7 @@ resource "null_resource" "uploader" {
   }
   # Upload files
   provisioner "local-exec" {
-    command = "gcloud storage cp --recursive ../infrastructure_files/gcs_bucket/* ${module.control_bucket.bucket.url}/"
+    command = "gcloud storage rsync --recursive --exclude='(^|.*/)(__pycache__/.*|\\.DS_Store)$' ../infrastructure_files/gcs_bucket ${module.control_bucket.bucket.url}"
   }
 }
 
@@ -161,6 +165,7 @@ resource "google_compute_instance" "server_vm" {
   metadata = {
     startup-script-url      = "${module.control_bucket.bucket.url}/webserver/startup.sh",
     webserver-config-bucket = module.control_bucket.bucket.name,
+    terraform-state-bucket  = var.terraform_state_bucket,
     ghpcfe-c2-topic         = module.pubsub.topic,
     hostname                = var.webserver_hostname
     deploy_mode             = var.deployment_mode
@@ -188,8 +193,8 @@ resource "google_compute_instance" "server_vm" {
 
   boot_disk {
     initialize_params {
-      image = "projects/rocky-linux-cloud/global/images/rocky-linux-8-v20220126"
-      size  = 30
+      image = "projects/advanced-compute-images/global/images/family/aci-cpu-rocky-linux-9-amd64"
+      size  = 50
       type  = "pd-ssd"
     }
   }
@@ -199,6 +204,26 @@ resource "google_compute_instance" "server_vm" {
     access_config {
       nat_ip = length(trimspace(var.static_ip)) > 0 ? var.static_ip : null
     }
+  }
+
+  # The boot disk holds the portal database (db.sqlite3) and the per-resource
+  # run-time directories. A server deployed before v1.109.0 also keeps each
+  # resource's Terraform state there until it is upgraded to Cloud Storage
+  # state (see "Upgrading an existing TKFE to Cloud Storage state" in the
+  # admin guide). A change to the image or disk size would replace an existing
+  # server together with that disk, so it applies to new deployments only.
+  #
+  # Because these changes are ignored, re-applying never moves an existing
+  # server to the new image. To do that on purpose, replace the server
+  # explicitly (terraform apply -replace=google_compute_instance.server_vm)
+  # or tear it down and redeploy. Either way the boot disk and everything on
+  # it is lost, so read "Recovering resources after losing the service
+  # machine" in the admin guide first.
+  lifecycle {
+    ignore_changes = [
+      boot_disk[0].initialize_params[0].image,
+      boot_disk[0].initialize_params[0].size,
+    ]
   }
 
 }

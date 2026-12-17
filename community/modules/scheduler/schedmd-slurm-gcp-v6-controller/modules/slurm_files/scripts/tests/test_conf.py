@@ -12,38 +12,25 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from pathlib import Path
 import pytest
 import mock
-from common import TstNodeset, TstCfg, TstMachineConf, TstTemplateInfo, Placeholder
+from common import TstNodeset, TstCfg, TstMachineConf, TstTemplateInfo, Placeholder, TstPartition
 
 from util import NSDict
 import conf
 import util
 
 
-def test_nodeset_tpu_lines():
-    nodeset = TstNodeset(
-        "turbo",
-        node_count_static=2,
-        node_count_dynamic_max=3,
-        node_conf={"red": "velvet"},
-    )
-    assert conf.nodeset_tpu_lines(nodeset, util.Lookup(TstCfg())) == "\n".join(
-        [
-            "NodeName=m22-turbo-[0-4] State=CLOUD red=velvet",
-            "NodeSet=turbo Nodes=m22-turbo-[0-4]",
-        ]
-    )
-
-
-def test_nodeset_lines():
+@pytest.mark.parametrize("skip", [False, True])
+def test_nodeset_lines(skip):
     nodeset = TstNodeset(
         "turbo",
         node_count_static=2,
         node_count_dynamic_max=3,
         node_conf={"red": "velvet", "CPUs": 55},
     )
-    lkp = util.Lookup(TstCfg(nodeset={'turbo': nodeset}))
+    lkp = util.Lookup(TstCfg(nodeset={'turbo': nodeset}, cloud_parameters={"skip_nodeset_lines": skip}))
     lkp.template_info = mock.Mock(return_value=TstTemplateInfo(
         gpu=util.AcceleratorInfo(type="Popov", count=33)
     ))
@@ -57,12 +44,76 @@ def test_nodeset_lines():
         cores_per_socket=11,
     )
     lkp.template_machine_conf = mock.Mock(return_value=mc) # type: ignore[method-assign]
-    assert conf.nodeset_lines(nodeset, lkp) == "\n".join(
-        [
-            "NodeName=m22-turbo-[0-4] State=CLOUD RealMemory=6 Boards=9 SocketsPerBoard=8 CoresPerSocket=11 ThreadsPerCore=10 CPUs=55 Gres=gpu:33 red=velvet",
-            "NodeSet=turbo Nodes=m22-turbo-[0-4]",
-        ]
+    lines = ["NodeName=m22-turbo-[0-4] State=CLOUD RealMemory=6 Boards=9 SocketsPerBoard=8 CoresPerSocket=11 ThreadsPerCore=10 CPUs=55 Gres=gpu:33 red=velvet"]
+    if not skip:
+        lines.append("NodeSet=turbo Nodes=m22-turbo-[0-4]")
+    assert conf.nodeset_lines(nodeset, lkp) == "\n".join(lines)
+
+
+@pytest.mark.parametrize(
+    "skip,partition_nodeset,expected",
+    [
+        (False, ["turbo", "empty"], "Nodes=turbo,empty,dyno "),
+        (True, ["turbo", "empty"], "Nodes=m22-turbo-[0-4],dyno "),
+    ],
+)
+def test_partitionlines_nodes(skip, partition_nodeset, expected):
+    turbo = TstNodeset("turbo", node_count_dynamic_max=5)
+    empty = TstNodeset("empty")
+    lkp = util.Lookup(TstCfg(
+        nodeset={"turbo": turbo, "empty": empty},
+        cloud_parameters={"skip_nodeset_lines": skip},
+    ))
+    lkp.template_machine_conf = mock.Mock(return_value=TstMachineConf(  # type: ignore[method-assign]
+        cpus=2, memory=8000, sockets=1, sockets_per_board=1, boards=1,
+        threads_per_core=1, cores_per_socket=2,
+    ))
+    part = TstPartition(
+        partition_nodeset=partition_nodeset,
+        partition_nodeset_dyn=["dyno"],
     )
+    assert expected in conf.SlurmConfigGenerator(lkp).partitionlines(part)
+
+
+def test_partitionlines_skip_nodeset_lines_all_empty():
+    lkp = util.Lookup(TstCfg(
+        nodeset={"empty": TstNodeset("empty")},
+        cloud_parameters={"skip_nodeset_lines": True},
+    ))
+    lkp.template_machine_conf = mock.Mock(return_value=TstMachineConf(  # type: ignore[method-assign]
+        cpus=2, memory=8000, sockets=1, sockets_per_board=1, boards=1,
+        threads_per_core=1, cores_per_socket=2,
+    ))
+    line = conf.SlurmConfigGenerator(lkp).partitionlines(TstPartition(partition_nodeset=["empty"]))
+    assert "Nodes=" not in line
+
+
+@pytest.mark.parametrize("version", ["24.11", "25.05", "25.11", "26.05"])
+@mock.patch("util.Lookup.slurm_version", new_callable=mock.PropertyMock)
+def test_make_cloud_conf_skip_nodeset_lines(mock_slurm_version, version):
+    import re
+    mock_slurm_version.return_value = version
+    part = TstPartition("p", partition_nodeset=["blue", "pink"])
+    part.partition_feature = None  # type: ignore[attr-defined]
+    lkp = util.Lookup(TstCfg(
+        install_dir="ukulele",
+        nodeset={
+            "blue": TstNodeset("blue", node_count_static=2),
+            "pink": TstNodeset("pink", node_count_dynamic_max=3),
+        },
+        partitions={"p": part},
+        cloud_parameters={"skip_nodeset_lines": True},
+    ))
+    lkp.template_info = mock.Mock(return_value=TstTemplateInfo(gpu=None))
+    lkp.template_machine_conf = mock.Mock(return_value=TstMachineConf(  # type: ignore[method-assign]
+        cpus=2, memory=8000, sockets=1, sockets_per_board=1, boards=1,
+        threads_per_core=1, cores_per_socket=2,
+    ))
+    cloud_conf = conf.get_generator(lkp).make_cloud_conf()
+    assert "PartitionName=p Nodes=m22-blue-[0-1],m22-pink-[0-2] " in cloud_conf
+    assert "NodeSet=" not in cloud_conf
+    # Without NodeSet lines a bare nodeset name is an invalid node name to slurmctld.
+    assert not re.search(r"(?<![-\w])(blue|pink)(?![-\w])", cloud_conf)
 
 
 @pytest.mark.parametrize(
@@ -318,6 +369,35 @@ def test_conflines_enable_openmetrics(mock_slurm_version, version, expect_featur
         assert "MetricsType=metrics/openmetrics" not in res
 
 
+@pytest.mark.parametrize("version", ["24.11", "25.05", "25.11", "26.05"])
+@pytest.mark.parametrize("as_nsdict", [False, True])
+@mock.patch('util.Lookup.slurm_version', new_callable=mock.PropertyMock)
+def test_conflines_job_limits(mock_slurm_version, as_nsdict, version):
+    mock_slurm_version.return_value = version
+    wrap = NSDict if as_nsdict else dict
+    limits = {"MaxArraySize": 10001, "MaxJobCount": 500000, "MinJobAge": 60}
+
+    # Unset and explicit None values are omitted.
+    for raw in ({}, {"max_array_size": None, "max_job_count": None, "min_job_age": None}):
+        lkp = util.Lookup(TstCfg(install_dir="ukulele", cloud_parameters=wrap(raw)))
+        lkp.template_info = mock.Mock(return_value=TstTemplateInfo(gpu=None))
+        res = conf.conflines(lkp).splitlines()
+        for key in limits:
+            assert not any(line.startswith(f"{key}=") for line in res)
+
+    # Zero is valid for max_array_size (disables job arrays) and must not be dropped.
+    lkp = util.Lookup(TstCfg(install_dir="ukulele", cloud_parameters=wrap({"max_array_size": 0})))
+    lkp.template_info = mock.Mock(return_value=TstTemplateInfo(gpu=None))
+    assert "MaxArraySize=0" in conf.conflines(lkp).splitlines()
+
+    params = {"max_array_size": 10001, "max_job_count": 500000, "min_job_age": 60}
+    lkp = util.Lookup(TstCfg(install_dir="ukulele", cloud_parameters=wrap(params)))
+    lkp.template_info = mock.Mock(return_value=TstTemplateInfo(gpu=None))
+    res = conf.conflines(lkp).splitlines()
+    for key, value in limits.items():
+        assert f"{key}={value}" in res
+
+
 @pytest.mark.parametrize(
     "version",
     ["25.05", "25.11"]
@@ -415,6 +495,69 @@ def test_install_slurm_conf_no_load_balancer(mock_chown, mock_gethostbyname, tmp
     content = conf_file.read_text()
     assert "SlurmctldHost=controller-0(5.6.7.8)" in content
 
+
+@pytest.mark.parametrize("use_v2411", [False, True])
+@mock.patch('util.Lookup.hostname', new_callable=mock.PropertyMock, return_value="c-ns1-1")
+def test_gen_topology_prebuckets_instances_once_across_nodesets(mock_hostname, use_v2411):
+    import conf_v2411
+
+    cfg = TstCfg(
+        slurm_cluster_name="c",
+        nodeset={
+            "ns1": TstNodeset("ns1", node_count_static=1, node_count_dynamic_max=1),
+            "ns2": TstNodeset("ns2", node_count_static=0, node_count_dynamic_max=2),
+            "ns3": TstNodeset("ns3", node_count_static=0, node_count_dynamic_max=1),
+        },
+    )
+    lkp = util.Lookup(cfg)
+    inst1 = mock.Mock(resource_status=mock.Mock(physical_host="/rack0/host0"))
+    inst1.name = "c-ns1-0"
+    inst2 = mock.Mock(resource_status=mock.Mock(physical_host="/rack1/host1"))
+    inst2.name = "c-ns2-1"
+    non_compute = mock.Mock(resource_status=mock.Mock(physical_host=""))
+    non_compute.name = "c-controller"
+    empty_name = mock.Mock(resource_status=mock.Mock(physical_host="/rack0/host9"))
+    empty_name.name = ""
+    none_name = mock.Mock(resource_status=mock.Mock(physical_host="/rack0/host8"))
+    none_name.name = None
+    lkp.instances = mock.Mock(
+        return_value={
+            "c-ns1-0": inst1,
+            "c-ns2-1": inst2,
+            "c-controller": non_compute,
+            "empty": empty_name,
+            "none": none_name,
+        }
+    )
+
+    builder: conf.TopologyBuilder | conf_v2411.TopologyBuilder = (
+        conf_v2411.gen_topology(lkp) if use_v2411 else conf.gen_topology(lkp)
+    )
+
+    # lkp.instances() is queried once even when a nodeset (ns3) has 0 running instances.
+    lkp.instances.assert_called_once()
+    assert set(builder.summary.physical_host.keys()) == {"c-ns1-0", "c-ns2-1"}
+    assert set(builder.summary.down_nodes) == {"c-ns1-1", "c-ns2-0", "c-ns3-0"}
+
+
+@mock.patch('util.Lookup.hostname', new_callable=mock.PropertyMock, return_value="c-ns1-1")
+def test_bucket_instances_by_nodeset_returns_plain_dict(mock_hostname):
+    cfg = TstCfg(
+        slurm_cluster_name="c",
+        nodeset={"ns1": TstNodeset("ns1", node_count_static=2)},
+    )
+    lkp = util.Lookup(cfg)
+    inst = mock.Mock(resource_status=mock.Mock(physical_host=""))
+    inst.name = "c-ns1-0"
+    empty = mock.Mock(resource_status=mock.Mock(physical_host=""))
+    empty.name = ""
+    lkp.instances = mock.Mock(return_value={"c-ns1-0": inst, "empty": empty})
+
+    buckets = conf.bucket_instances_by_nodeset(lkp)
+
+    assert type(buckets) is dict
+    assert buckets == {"ns1": [inst]}
+
 @mock.patch("util.Lookup.slurm_version", new_callable=mock.PropertyMock)
 def test_v2605_generator_tpu_vs_cpu(mock_slurm_version, tmp_path):
     import yaml
@@ -454,6 +597,7 @@ def test_v2605_generator_tpu_vs_cpu(mock_slurm_version, tmp_path):
     assert "GresTypes=tpu" not in cpu_conflines
     assert "JobSubmitPlugins=tpu" not in cpu_conflines
     assert "CliFilterPlugins=tpu" not in cpu_conflines
+    assert "enable_async_reply" not in cpu_conflines
 
     # 2. TPU cluster on 26.05 -> Includes GresTypes=tpu, JobSubmitPlugins=tpu, CliFilterPlugins=tpu, gres, and topology
     ns_v6e_static = TstNodeset(
@@ -503,6 +647,7 @@ def test_v2605_generator_tpu_vs_cpu(mock_slurm_version, tmp_path):
     assert "GresTypes=tpu" in tpu_conflines
     assert "JobSubmitPlugins=tpu" in tpu_conflines
     assert "CliFilterPlugins=tpu" in tpu_conflines
+    assert "enable_async_reply" in tpu_conflines
 
     cloud_conf = gen_tpu.make_cloud_conf()
     assert "Gres=tpu:v6e:4" in cloud_conf
@@ -516,8 +661,7 @@ def test_v2605_generator_tpu_vs_cpu(mock_slurm_version, tmp_path):
 
     # Gres conf lines
     gres_lines = gen_tpu.gen_cloud_gres_conf_lines()
-    assert "Name=tpu Type=v6e File=/dev/vfio/devices/vfio[0-3]" in gres_lines
-    assert "Name=tpu Type=tpu7x File=/dev/vfio/devices/vfio[0-3]" in gres_lines
+    assert "Name=tpu File=/dev/vfio/devices/vfio[0-3]" in gres_lines
 
     # Topology YAML v2605: TOPOLOGY_TPU_BLOCK for static, topology/tree for dynamic
     gen_tpu.generate_topology_data()

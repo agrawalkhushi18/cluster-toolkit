@@ -204,7 +204,8 @@ class FilesystemImportView(SuperUserRequiredMixin, CreateView):
         self.object.save()
 
         export = FilesystemExport(
-            filesystem=self.object, export_name=form.data["share_name"]
+            filesystem=self.object,
+            export_name=form.cleaned_data["share_name"],
         )
         export.save()
 
@@ -233,7 +234,7 @@ class FilesystemImportUpdateView(SuperUserRequiredMixin, UpdateView):
         self.object = form.save()
 
         export = self.object.exports.first()
-        export.export_name = form.data["share_name"]
+        export.export_name = form.cleaned_data["share_name"]
         export.save()
 
         return super().form_valid(form)
@@ -261,7 +262,7 @@ class FilesystemImportDetailView(SuperUserRequiredMixin, generic.DetailView):
 # Other supporting views
 
 
-class FilesystemTFLogView(StreamingFileView):
+class FilesystemTFLogView(SuperUserRequiredMixin, StreamingFileView):
     def get_file_info(self):
         fs_id = self.kwargs.get("pk")
         fs = get_object_or_404(Filesystem, pk=fs_id)
@@ -283,11 +284,11 @@ class BackendDestroyFilesystem(BackendAsyncView):
         fs.cloud_state = "xm"
         fs.save()
 
-    async def get(self, request, pk):
+    async def post(self, request, pk):
         """this will invoke the background tasks and return immediately"""
         # Mixins don't yet work with Async views
         if not await sync_to_async(lambda: request.user.is_authenticated)():
-            return redirect_to_login(request.get_full_path)
+            return redirect_to_login(reverse("fs-destroy", kwargs={"pk": pk}))
         await self.test_user_is_cluster_admin(request.user)
 
         args = await self.get_orm(pk)

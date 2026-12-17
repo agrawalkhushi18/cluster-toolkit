@@ -54,7 +54,6 @@ from ..models import (
     FilesystemExport,
     MountPoint,
     FilesystemImpl,
-    Role,
     ClusterPartition,
     VirtualSubnet,
     Task,
@@ -62,6 +61,7 @@ from ..models import (
     ContainerRegistry,
 )
 from ..serializers import ClusterSerializer
+from ..permissions import ClusterAdminRequiredMixin, is_cluster_admin
 from ..forms import ClusterForm, ClusterMountPointForm, ClusterPartitionForm, ContainerRegistryForm
 from ..cluster_manager import cloud_info, c2, utils
 from ..cluster_manager.clusterinfo import ClusterInfo
@@ -74,8 +74,32 @@ import secrets
 
 logger = logging.getLogger(__name__)
 
+
+def _clusters_for_user(qs, user):
+    if not getattr(user, "is_authenticated", False):
+        return qs.none()
+    if is_cluster_admin(user):
+        return qs
+    return qs.filter(authorised_users=user).distinct()
+
 class ClusterPartitionDeleteView(LoginRequiredMixin, View):
     def post(self, request, *args, **kwargs):
+        user = request.user
+        try:
+            is_admin = is_cluster_admin(user)
+        except Exception:
+            logger.exception("Failed to verify permissions for partition deletion")
+            return JsonResponse(
+                {'success': False, 'error': 'Failed to verify permissions.'},
+                status=500,
+            )
+
+        if not is_admin:
+            return JsonResponse(
+                {'success': False, 'error': 'Permission denied.'},
+                status=403,
+            )
+
         partition_id = kwargs.get('partition_id')
         #logger.info(partition_id)
         try:
@@ -85,8 +109,12 @@ class ClusterPartitionDeleteView(LoginRequiredMixin, View):
             return JsonResponse({'success': True})
         except ClusterPartition.DoesNotExist:
             return JsonResponse({'success': False, 'error': 'Partition not found.'}, status=404)
-        except Exception as e:
-            return JsonResponse({'success': False, 'error': str(e)}, status=500)
+        except Exception:
+            logger.exception("Failed to delete partition ID: %s", partition_id)
+            return JsonResponse(
+                {'success': False, 'error': 'Failed to delete partition.'},
+                status=500,
+            )
 
 
 class ClusterListView(LoginRequiredMixin, generic.ListView):
@@ -97,7 +125,7 @@ class ClusterListView(LoginRequiredMixin, generic.ListView):
 
     def get_queryset(self):
         qs = super().get_queryset()
-        if self.request.user.has_admin_role():
+        if is_cluster_admin(self.request.user):
             return qs
         wanted_items = set()
         for cluster in qs:
@@ -114,9 +142,7 @@ class ClusterListView(LoginRequiredMixin, generic.ListView):
             if cluster.status in ["c", "i", "t"]:
                 loading = 1
                 break
-        admin_view = 0
-        if self.request.user.has_admin_role():
-            admin_view = 1
+        admin_view = 1 if is_cluster_admin(self.request.user) else 0
         context = super().get_context_data(*args, **kwargs)
         context["loading"] = loading
         context["admin_view"] = admin_view
@@ -130,10 +156,11 @@ class ClusterDetailView(LoginRequiredMixin, generic.DetailView):
     model = Cluster
     template_name = "cluster/detail.html"
 
+    def get_queryset(self):
+        return _clusters_for_user(super().get_queryset(), self.request.user)
+
     def get_context_data(self, **kwargs):
-        admin_view = 0
-        if self.request.user.has_admin_role():
-            admin_view = 1
+        admin_view = 1 if is_cluster_admin(self.request.user) else 0
         context = super().get_context_data(**kwargs)
         context["navtab"] = "cluster"
         context["admin_view"] = admin_view
@@ -142,7 +169,7 @@ class ClusterDetailView(LoginRequiredMixin, generic.DetailView):
         #     ClusterInstanceType.objects.filter(cluster=self.kwargs['pk'])
         return context
 
-class ClusterCreateView(LoginRequiredMixin, CreateView):
+class ClusterCreateView(ClusterAdminRequiredMixin, CreateView):
     """Custom CreateView for Cluster model"""
 
     def get(self, request, *args, **kwargs):
@@ -167,7 +194,7 @@ class ClusterCreateView(LoginRequiredMixin, CreateView):
             messages.error(self.request, "Please create a credential before creating a cluster.")
             return redirect('credentials')  # Adjust to your credential creation view name
 
-class ClusterUpdateView(LoginRequiredMixin, UpdateView):
+class ClusterUpdateView(ClusterAdminRequiredMixin, UpdateView):
     """Custom UpdateView for Cluster model"""
 
     model = Cluster
@@ -459,6 +486,27 @@ class ClusterUpdateView(LoginRequiredMixin, UpdateView):
             form.add_error("login_node_disk_type", "Invalid Disk Type")
             return self.form_invalid(form)
 
+        # Reject controller/login machine types too small to run node setup.
+        # The OFE bootstrap (yum + ansible + spack) OOMs on ~2 GB nodes and dies
+        # silently, leaving the cluster stuck initializing. Require at least 4 GB.
+        min_ram_mb = 4096
+        for field_name, instance_type in [
+            ("controller_instance_type", self.object.controller_instance_type),
+            ("login_node_instance_type", self.object.login_node_instance_type),
+        ]:
+            try:
+                node_memory = machine_info[instance_type]["memory"]
+            except KeyError:
+                form.add_error(field_name, f"Invalid machine type {instance_type}")
+                return self.form_invalid(form)
+            if node_memory < min_ram_mb:
+                form.add_error(
+                    field_name,
+                    f"{instance_type} has {node_memory} MB RAM; at least "
+                    f"{min_ram_mb} MB is required for cluster node setup.",
+                )
+                return self.form_invalid(form)
+
         # Verify formset validity (surprised there's no method to do this)
         for formset, formset_name in [
             (mountpoints, "mountpoints"),
@@ -470,6 +518,47 @@ class ClusterUpdateView(LoginRequiredMixin, UpdateView):
             if not formset.is_valid():
                 form.add_error(None, f"Error in {formset_name} section")
                 return self.form_invalid(form)
+
+        # Check partition RAM before anything below is deleted; an unknown
+        # machine type is left to the partition checks in the transaction.
+        for part_form in partitions.forms:
+            part_data = part_form.cleaned_data
+            if not part_data or part_data.get("DELETE"):
+                continue
+            machine_type = part_data.get("machine_type")
+            node_memory = machine_info.get(machine_type, {}).get("memory")
+            if node_memory is not None and node_memory < min_ram_mb:
+                form.add_error(
+                    None,
+                    f"Partition {part_data.get('name')}: {machine_type} has "
+                    f"{node_memory} MB RAM; at least {min_ram_mb} MB is "
+                    "required for compute node setup.",
+                )
+                return self.form_invalid(form)
+
+        # Spack must live on a shared filesystem so compute nodes can see it.
+        # If no mount point covers the configured spack directory, the cluster
+        # would deploy "ready" but every Spack operation would fail on the
+        # compute nodes. Require some mount point to be a prefix of spackdir.
+        spackdir = self.object.spackdir
+        mount_paths = [
+            mp_form.cleaned_data.get("mount_path")
+            for mp_form in mountpoints.forms
+            if mp_form.cleaned_data
+            and not mp_form.cleaned_data.get("DELETE", False)
+            and mp_form.cleaned_data.get("mount_path")
+        ]
+        if not any(
+            spackdir == mp or spackdir.startswith(mp.rstrip("/") + "/")
+            for mp in mount_paths
+        ):
+            form.add_error(
+                None,
+                f"The spack directory ({spackdir}) is not on any shared mount "
+                "point. Add a mount point whose path is a parent of the spack "
+                "directory, or change the spack directory.",
+            )
+            return self.form_invalid(form)
 
         # Cluster nodes have no external IP, so during bootstrap they reach the
         # control bucket (Google APIs) and package mirrors only through Private
@@ -506,44 +595,45 @@ class ClusterUpdateView(LoginRequiredMixin, UpdateView):
             )
             return self.form_invalid(form)
 
-        # Get the existing MountPoint objects associated with the cluster
-        existing_mount_points = MountPoint.objects.filter(cluster=self.object)
-
-        # Iterate through the existing mount points and check if they are in the updated formset
-        for mount_point in existing_mount_points:
-            if not any(mount_point_form.instance == mount_point for mount_point_form in mountpoints.forms):
-                # The mount point is not in the updated formset, so delete it
-                mount_point_path = mount_point.mount_path
-                mount_point_id = mount_point.pk
-                logger.info(f"Deleting mount point: {mount_point_path}, ID: {mount_point_id}")
-                mount_point.delete()
-
-       # Get the existing ClusterPartition objects associated with the cluster
-        existing_partitions = ClusterPartition.objects.filter(cluster=self.object)
-
-        logger.info(f"Processing total {len(partitions.forms)} partition forms.")
-        logger.info(f"Existing number of partitions is {len(partitions.forms)}.")
-
-        for partition in existing_partitions:
-            #logger.info(f"Checking existing partition: {partition.name}")
-            found = False
-            for partition_form in partitions.forms:
-                #logger.info(f"Checking form for partition: {partition_form.instance.name}")
-                if partition_form.instance == partition:
-                    found = True
-                    delete_status = partition_form.cleaned_data.get('DELETE', False)
-                    if delete_status:
-                        # Log the intent to delete then delete the partition
-                        logger.info(f"Partition: {partition.name} (ID: {partition.pk}) marked for deletion.")
-                        partition.delete()
-                    else:
-                        logger.info(f"No deletion requested for existing partition: {partition.name}.")
-            if not found:
-                # Log if no corresponding form was found for the partition
-                logger.info(f"No form found for Partition: {partition.name}.")
-
         try:
             with transaction.atomic():
+                # Deletes run in the transaction so a validation error undoes them.
+                # Get the existing MountPoint objects associated with the cluster
+                existing_mount_points = MountPoint.objects.filter(cluster=self.object)
+
+                # Iterate through the existing mount points and check if they are in the updated formset
+                for mount_point in existing_mount_points:
+                    if not any(mount_point_form.instance == mount_point for mount_point_form in mountpoints.forms):
+                        # The mount point is not in the updated formset, so delete it
+                        mount_point_path = mount_point.mount_path
+                        mount_point_id = mount_point.pk
+                        logger.info(f"Deleting mount point: {mount_point_path}, ID: {mount_point_id}")
+                        mount_point.delete()
+
+                # Get the existing ClusterPartition objects associated with the cluster
+                existing_partitions = ClusterPartition.objects.filter(cluster=self.object)
+
+                logger.info(f"Processing total {len(partitions.forms)} partition forms.")
+                logger.info(f"Existing number of partitions is {len(partitions.forms)}.")
+
+                for partition in existing_partitions:
+                    #logger.info(f"Checking existing partition: {partition.name}")
+                    found = False
+                    for partition_form in partitions.forms:
+                        #logger.info(f"Checking form for partition: {partition_form.instance.name}")
+                        if partition_form.instance == partition:
+                            found = True
+                            delete_status = partition_form.cleaned_data.get('DELETE', False)
+                            if delete_status:
+                                # Log the intent to delete then delete the partition
+                                logger.info(f"Partition: {partition.name} (ID: {partition.pk}) marked for deletion.")
+                                partition.delete()
+                            else:
+                                logger.info(f"No deletion requested for existing partition: {partition.name}.")
+                    if not found:
+                        # Log if no corresponding form was found for the partition
+                        logger.info(f"No form found for Partition: {partition.name}.")
+
                 self.object = form.save()
 
                 mountpoints.instance = self.object
@@ -657,7 +747,7 @@ class ClusterUpdateView(LoginRequiredMixin, UpdateView):
         return super().form_valid(form)
 
 
-class ClusterDeleteView(LoginRequiredMixin, DeleteView):
+class ClusterDeleteView(ClusterAdminRequiredMixin, DeleteView):
     """Custom DeleteView for Cluster model"""
 
     model = Cluster
@@ -674,7 +764,7 @@ class ClusterDeleteView(LoginRequiredMixin, DeleteView):
         return reverse("clusters")
 
 
-class ClusterDestroyView(LoginRequiredMixin, generic.DetailView):
+class ClusterDestroyView(ClusterAdminRequiredMixin, generic.DetailView):
     """Custom View to confirm Cluster destroy"""
 
     model = Cluster
@@ -690,7 +780,7 @@ class ClusterDestroyView(LoginRequiredMixin, generic.DetailView):
         return context
 
 
-class ClusterCostView(LoginRequiredMixin, generic.DetailView):
+class ClusterCostView(ClusterAdminRequiredMixin, generic.DetailView):
     """Custom view for a cluster's cost analysis"""
 
     model = Cluster
@@ -725,7 +815,7 @@ class ClusterCostView(LoginRequiredMixin, generic.DetailView):
         return context
 
 
-class ClusterLogFileView(LoginRequiredMixin, StreamingFileView):
+class ClusterLogFileView(ClusterAdminRequiredMixin, StreamingFileView):
     """View for cluster provisioning logs"""
 
     bucket = utils.load_config()["server"]["gcs_bucket"]
@@ -784,7 +874,7 @@ class ClusterLogFileView(LoginRequiredMixin, StreamingFileView):
         return self._create_file_info_object(entry, *extra_args)
 
 
-class ClusterLogView(LoginRequiredMixin, generic.DetailView):
+class ClusterLogView(ClusterAdminRequiredMixin, generic.DetailView):
     """View to display cluster log files"""
 
     model = Cluster
@@ -800,12 +890,13 @@ class ClusterLogView(LoginRequiredMixin, generic.DetailView):
         return context
 
 
-class ClusterCostExportView(LoginRequiredMixin, generic.DetailView):
+class ClusterCostExportView(ClusterAdminRequiredMixin, generic.DetailView):
     """Export raw cost data per cluster as CSV"""
 
     model = Cluster
 
     def get(self, request, *args, **kwargs):
+        cluster = self.get_object()
         response = HttpResponse(content_type="text/csv")
         writer = csv.writer(response)
         writer.writerow(["Job ID", "User", "Application", "Partition",
@@ -813,7 +904,7 @@ class ClusterCostExportView(LoginRequiredMixin, generic.DetailView):
                          "Node Price (per hour)", "Job Cost"])
 
         for job in Job.objects.filter(
-                cluster=self.kwargs["pk"]).values_list("id", "user__username",
+                cluster=cluster).values_list("id", "user__username",
                 "application__name", "partition__name", "number_of_nodes",
                 "ranks_per_node", "runtime", "node_price", "job_cost"):
             writer.writerow(job)
@@ -833,15 +924,9 @@ class ClusterViewSet(viewsets.ModelViewSet):
     serializer_class = ClusterSerializer
 
     def get_queryset(self):
-        # cluster admins can see all the clusters
-        if Role.CLUSTERADMIN in [x.id for x in self.request.user.roles.all()]:
-            queryset = Cluster.objects.all().order_by("name")
-        # ordinary user can only see clusters authorised to use
-        else:
-            queryset = Cluster.objects.filter(
-                authorised_users__id=self.request.user.id
-            ).order_by("name")
-        return queryset
+        return _clusters_for_user(
+            Cluster.objects.all(), self.request.user
+        ).order_by("name")
 
     @action(methods=["get"], detail=True, permission_classes=[IsAuthenticated])
     def get_users(self, request, unused_pk):
@@ -1057,7 +1142,6 @@ class BackendReconfigureCluster(BackendAsyncView):
 
     def cmd(self, unused_task_id, unused_token, cluster):
         ci = ClusterInfo(cluster)
-        ci.update()
         ci.reconfigure_cluster()
 
     async def get(self, request, pk):
@@ -1127,7 +1211,7 @@ class BackendDestroyCluster(BackendAsyncView):
         )
 
 
-class BackendSyncCluster(LoginRequiredMixin, generic.View):
+class BackendSyncCluster(ClusterAdminRequiredMixin, generic.View):
     """Backend handler for cluster syncing"""
 
     def get(self, request, pk, *args, **kwargs):
@@ -1145,7 +1229,9 @@ class BackendSyncCluster(LoginRequiredMixin, generic.View):
             cluster.save()
             return True
 
-        cluster = get_object_or_404(Cluster, pk=pk)
+        cluster = get_object_or_404(
+            _clusters_for_user(Cluster.objects.all(), request.user), pk=pk
+        )
         cluster.status = "i"
         cluster.save()
         c2.send_command(pk, "SYNC", data={}, on_response=response)
@@ -1167,7 +1253,9 @@ class BackendClusterStatus(LoginRequiredMixin, generic.View):
         This handles GET request with parameter pk.
         for example: /backend/cluster-status/50
         """
-        cluster = get_object_or_404(Cluster, pk=pk)
+        cluster = get_object_or_404(
+            _clusters_for_user(Cluster.objects.all(), request.user), pk=pk
+        )
         logger.info(f"Current cluster {pk} status: {cluster.status}")
 
         payload = {"status": cluster.status}
@@ -1224,7 +1312,9 @@ class BackendAuthUserGCP2(LoginRequiredMixin, generic.View):
     #     Google side should update browser message to show completion
 
     def get(self, request, pk):
-        cluster = get_object_or_404(Cluster, pk=pk)
+        cluster = get_object_or_404(
+            _clusters_for_user(Cluster.objects.all(), request.user), pk=pk
+        )
         user = request.user
 
         try:
@@ -1288,7 +1378,9 @@ class BackendAuthUserGCP2(LoginRequiredMixin, generic.View):
         return JsonResponse({"taskid": task_id})
 
     def post(self, request, pk):
-        cluster = get_object_or_404(Cluster, pk=pk)
+        cluster = get_object_or_404(
+            _clusters_for_user(Cluster.objects.all(), request.user), pk=pk
+        )
 
         try:
             logger.debug("Received POST from browser for GCS Auth.")
@@ -1318,7 +1410,9 @@ class AuthUserGCP(LoginRequiredMixin, generic.View):
     """A view keep interactive watch on adding a user's GCS auth creds"""
 
     def get(self, request, pk):
-        cluster = Cluster.objects.get(pk=pk)
+        cluster = get_object_or_404(
+            _clusters_for_user(Cluster.objects.all(), request.user), pk=pk
+        )
         return render(
             request,
             "cluster/user_auth_gcp.html",

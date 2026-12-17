@@ -26,7 +26,19 @@ This guide also includes a `gke-tpu-7x-job.yaml` that creates a Kubernetes Pod a
 
 Before you start, make sure you have performed the following tasks:
 
-1. Enable the Google Kubernetes Engine API.
+1. Enable the required Google Cloud APIs (`compute.googleapis.com`, `container.googleapis.com`, `iam.googleapis.com`, `storage.googleapis.com`):
+
+   ```bash
+   gcloud services enable \
+     compute.googleapis.com \
+     container.googleapis.com \
+     iam.googleapis.com \
+     storage.googleapis.com \
+     --project=<PROJECT_ID>
+   ```
+
+   In supported regions, the Google Cloud ML Diagnostics daemon is enabled by default; see [Google Cloud ML Diagnostics daemon](#google-cloud-ml-diagnostics-daemon) for the additional required APIs, Observability Analytics setup, or opt-out instructions.
+
 2. If you want to use the Google Cloud CLI for this task, [install](https://cloud.google.com/sdk/docs/install) and then [initialize](https://cloud.google.com/sdk/docs/initializing) the gcloud CLI. If you previously installed the gcloud CLI, get the latest version by running `gcloud components update`.
    - **NOTE**: For existing gcloud CLI installations, make sure to set the compute/region and compute/zone properties. By setting default locations, you can avoid errors in gcloud CLI like the following: One of [--zone, --region] must be supplied: Please specify location.
 3. Ensure that you have enough quota for **TPU 7x** in the specified region.
@@ -43,26 +55,20 @@ Before you start, make sure you have performed the following tasks:
 This section guides you through the cluster creation process.
 
 1. [Launch Cloud Shell](https://cloud.google.com/shell/docs/launching-cloud-shell). You can use a different environment; however, we recommend Cloud Shell because the dependencies are already pre-installed for Cluster Toolkit. If you don't want to use Cloud Shell, follow the instructions to [install dependencies](https://cloud.google.com/cluster-toolkit/docs/setup/install-dependencies) to prepare a different environment.
-2. Clone the Cluster Toolkit from the git repository:
+2. From the root of the [`cluster-toolkit`](https://github.com/GoogleCloudPlatform/cluster-toolkit) repository, build `./gcluster` (if not already built):
 
     ```bash
-    cd ~
-    git clone https://github.com/GoogleCloudPlatform/cluster-toolkit.git
+    test -x ./gcluster || make
     ```
 
-3. Install the Cluster Toolkit:
-
-    ```bash
-    cd cluster-toolkit && git checkout main && make
-    ```
-
-4. Create a Cloud Storage bucket to store the state of the Terraform deployment:
+3. Create a Cloud Storage bucket to store the state of the Terraform deployment:
 
     ```bash
     gcloud storage buckets create gs://BUCKET_NAME \
       --default-storage-class=STANDARD \
       --location=COMPUTE_REGION \
-      --uniform-bucket-level-access
+      --uniform-bucket-level-access \
+      --public-access-prevention
     gcloud storage buckets update gs://BUCKET_NAME --versioning
     ```
 
@@ -70,36 +76,35 @@ This section guides you through the cluster creation process.
    - `BUCKET_NAME`: the name of the new Cloud Storage bucket (e.g., `tpu-7x-bucket`).
    - `COMPUTE_REGION`: the compute region for the cluster (e.g., `us-central1`).
 
-5. In the `examples/gke-tpu-7x/gke-tpu-7x-deployment.yaml` file, replace the following variables in the `terraform_backend_defaults` and `vars` sections to match the specific values for your deployment:
+4. In the `examples/gke-tpu-7x/gke-tpu-7x-deployment.yaml` file, replace the following variables in the `terraform_backend_defaults` and `vars` sections to match the specific values for your deployment:
    - `bucket`: the name of the Cloud Storage bucket you created in the previous step.
    - `project_id`: your Google Cloud project ID.
    - `region`: the compute region for the cluster.
    - `zone`: the compute zone for the TPUs.
    - `num_slices`: the number of TPU slices (node pools) to create.
-   - `machine_type`: the machine type of the TPU.
+   - `compute_machine_type`: the machine type of the TPU.
    - `tpu_topology`: the TPU placement topology for the node pool.
    - `authorized_cidr`: The IP address range you want to allow to connect with the cluster.
    - `reservation_affinity`: the reservation settings (by default, specify the reservation name under Option 1, or uncomment an alternative consumption model such as DWS Flex Start, DWS Flex Start + Queued Provisioning, Spot, or On-Demand).
 
-    > **Note:** The `static_node_count` is now automatically calculated from `machine_type`, `num_slices` and `tpu_topology`. It is derived using the formula: `(total_chips_in_topology / chips_per_machine)`. For further details, please refer [appendix](#node-count-calculation)
+    > **Note:** The `static_node_count` is now automatically calculated from `compute_machine_type`, `num_slices` and `tpu_topology`. It is derived using the formula: `(total_chips_in_topology / chips_per_machine)`. For further details, please refer [appendix](#node-count-calculation)
 
-6. To modify advanced settings, edit `examples/gke-tpu-7x/gke-tpu-7x.yaml`.
+5. To modify advanced settings, edit `examples/gke-tpu-7x/gke-tpu-7x.yaml`.
 
     > **Note:** Queued provisioning (Option 3) is only supported on multi-host TPU slices. For more information, see [About flex-start provisioning mode](https://cloud.google.com/kubernetes-engine/docs/concepts/dws).
 
-7. Generate [Application Default Credentials (ADC)](https://cloud.google.com/docs/authentication/provide-credentials-adc#google-idp) to provide access to Terraform.
+6. Generate [Application Default Credentials (ADC)](https://cloud.google.com/docs/authentication/provide-credentials-adc#google-idp) to provide access to Terraform.
 
     ```bash
     gcloud auth application-default login
     ```
 
-8. Deploy the blueprint to provision the GKE infrastructure:
+7. Deploy the blueprint to provision the GKE infrastructure:
 
     ```bash
-     cd ~/cluster-toolkit
-     ./gcluster deploy -d \
-     examples/gke-tpu-7x/gke-tpu-7x-deployment.yaml \
-     examples/gke-tpu-7x/gke-tpu-7x.yaml
+    ./gcluster deploy -d \
+    examples/gke-tpu-7x/gke-tpu-7x-deployment.yaml \
+    examples/gke-tpu-7x/gke-tpu-7x.yaml
     ```
 
    This process will take several minutes.
@@ -119,11 +124,10 @@ This repository also includes an advanced blueprint, `gke-tpu-7x-advanced.yaml`,
 
 The process is nearly identical to the basic deployment.
 
-1. Ensure you have completed steps 1-7 from the "Create a cluster" section above. The same `gke-tpu-7x-deployment.yaml` file can be used.
+1. Ensure you have completed steps 1-6 from the "Create a cluster" section above. The same `gke-tpu-7x-deployment.yaml` file can be used.
 2. In the final deploy command, simply point to the `gke-tpu-7x-advanced.yaml` blueprint instead.
 
     ```sh
-    cd ~/cluster-toolkit
     ./gcluster deploy -d \
     examples/gke-tpu-7x/gke-tpu-7x-deployment.yaml \
     examples/gke-tpu-7x/gke-tpu-7x-advanced.yaml
@@ -150,7 +154,7 @@ By default, the toolkit dynamically applies an embedded kueue configuration base
     A sample job file is provided: `kueue-job-sample.yaml`.
 
     ```sh
-    kubectl create -f ~/cluster-toolkit/examples/gke-tpu-7x/kueue-job-sample.yaml
+    kubectl create -f examples/gke-tpu-7x/kueue-job-sample.yaml
     ```
 
 4. **Validation:** Check the status of your workload.
@@ -199,7 +203,7 @@ The `gke-tpu-7x-job.yaml` file creates a Pod resource in Kubernetes. The workloa
    The sample job file already contains the correct node selectors for the example deployment.
 
     ```bash
-    kubectl create -f ~/cluster-toolkit/examples/gke-tpu-7x/gke-tpu-7x-job.yaml
+    kubectl create -f examples/gke-tpu-7x/gke-tpu-7x-job.yaml
     ```
 
    This command returns a Pod name.
@@ -228,6 +232,54 @@ To leverage ML Diagnostics in your own workloads, you need to integrate the ML D
 
 To test ML Diagnostics with a sample workload, refer to the [ML Diagnostics Sample Workload Test README](../gke-tpu-v6e/ml-diagnostics-sample-workload-test/README.md). This guide explains how to build a test image and run a job to verify metrics and profiling in the Google Cloud Console.
 
+<a id="optional-google-cloud-ml-diagnostics-daemon"></a>
+### Google Cloud ML Diagnostics daemon
+
+Both `gke-tpu-7x.yaml` and `gke-tpu-7x-advanced.yaml` deploy the self-managed Google Cloud ML Diagnostics daemon (`mldiagnostics-daemon`) as a DaemonSet on TPU nodes by default in supported regions (`asia-south1`, `europe-west1`, `us-central1`, `us-east1`, `us-east4`, `us-east5`, `us-west1`), and default to `false` in other regions. For setup details and the latest updates, see the [ML Diagnostics overview](https://docs.cloud.google.com/tpu/docs/ml-diagnostics/overview), [ML Diagnostics with Cluster Toolkit](https://docs.cloud.google.com/tpu/docs/ml-diagnostics/cluster-toolkit), and the [Google Cloud ML Diagnostics guide](../../docs/ml-diagnostics.md).
+
+To opt out in a supported region, uncomment `enable_ml_diagnostics_daemon: false` in the `vars` section of `examples/gke-tpu-7x/gke-tpu-7x-deployment.yaml`. If you are re-deploying an existing cluster in a supported region (`gcluster create -w` and `gcluster deploy`) that previously omitted this setting, set `enable_ml_diagnostics_daemon: false` first unless you are ready to enable the daemon (which requires the APIs below, adds conditional project IAM bindings, and creates the `diagon` namespace). To explicitly enable the daemon in another region, set `enable_ml_diagnostics_daemon: true` in `vars`.
+
+> **Note:** [Automatic profile capture](https://docs.cloud.google.com/tpu/docs/ml-diagnostics/workload-monitoring) is in Preview and requires your project to be allowlisted. In `us-central1`, workload monitoring also currently requires project allowlisting, while daemon registration, on-demand profiling, and continuous profiling work without it. Contact your Google Cloud account team to request access.
+
+When enabled:
+
+- `enable_ml_diagnostics` must stay `true` on the `gke-tpu-7x-cluster` module (the blueprint default). ML Diagnostics requires GKE `1.35.0-gke.3065000` or higher.
+- For new clusters on `gke-tpu-7x.yaml` and `gke-tpu-7x-advanced.yaml`, `version_prefix` in the `gke-tpu-7x-cluster` module settings defaults to `"1.36."` to meet the GKE `1.36.4-gke.1247000+` requirement for Workload Monitoring (GA; currently requires project allowlisting in `us-central1`) and Auto-Capture (Preview; requires project allowlisting). Existing clusters deployed on GKE `1.35` stay on their current minor version because minor auto-upgrades are disabled; upgrade existing clusters via the GKE console or `gcloud container clusters upgrade` to use Workload Monitoring and Auto-Capture. To change the version prefix on a new cluster, edit `version_prefix` in the `gke-tpu-7x-cluster` module settings (if set to `"1.35."`, enabling the daemon prints a non-blocking version warning while continuous and on-demand profiling still work).
+- The `diagon-daemon` DaemonSet is deployed in its own `diagon` namespace and runs on x86 TPU and GPU nodes. This namespace is created and removed together with the daemon, so don't set the cluster `namespace` (`user_namespace`) to `diagon` or store other workloads in it. If the cluster already has a manually created `diagon` namespace, make sure nothing else runs in it and delete it first (`kubectl delete namespace diagon`).
+- The node pool service account is granted `roles/storage.objectUser` (read, write, and delete objects) and `roles/storage.bucketViewer`, limited by an IAM condition to the default ML Diagnostics buckets in the cluster's region (`diagon-<project_number>-<region>-*`), which ML Diagnostics creates on the first run. If your workloads write profiles to a custom `gcs_path` bucket, grant `node_pool_service_account` access to that bucket separately.
+- On-demand profiling and TPU continuous snapshots (port `9999`) work both with Workload Identity (for example, `gcluster job submit --enable-ml-diagnostics --service-account workload-identity-k8s-sa`) and with `hostNetwork: true`. Use Workload Identity for jobs that use the ML Diagnostics SDK; if an SDK job needs `hostNetwork: true` (for example, for multi-slice TPU performance), grant `roles/hypercomputecluster.editor` to `node_pool_service_account`. Plain jobs without the SDK can run without Workload Identity on GKE `1.36.4-gke.1247000` or higher.
+- Private clusters and clusters inside a VPC Service Controls perimeter need outbound HTTPS access to `us-central1-docker.pkg.dev` (daemon image) and `<region>-agentcommunication.googleapis.com`. Deployment does not wait for the daemon pods to become ready.
+
+Before deploying with the daemon enabled, enable these APIs in addition to the ones listed in [Before you begin](#before-you-begin), and turn on Observability Analytics for the project's `_Default` log bucket (a one-time, project-wide change requiring the `logging.buckets.update` permission):
+
+```bash
+gcloud services enable \
+  hypercomputecluster.googleapis.com \
+  logging.googleapis.com \
+  monitoring.googleapis.com \
+  cloudresourcemanager.googleapis.com \
+  --project=<PROJECT_ID>
+
+gcloud logging buckets update _Default \
+  --location=global \
+  --enable-analytics \
+  --project=<PROJECT_ID>
+```
+
+To check that the daemon is running after deployment, confirm there is one `Running` pod per x86 TPU or GPU node and verify that every daemon pod logged `Received successful DaemonRegistrationResponse from backend` (prints one registration line per pod):
+
+```bash
+kubectl get pods -n diagon -l name=diagon-daemon -o wide
+kubectl logs -n diagon -l name=diagon-daemon -c diagon-daemon --prefix --tail=-1 \
+  | grep "Received successful DaemonRegistrationResponse from backend"
+```
+
+To pin a specific daemon version instead of `:latest`, or if your cluster has restricted registry access and you mirror the image to your own Artifact Registry, set `ml_diagnostics_daemon_image` in the `gke-tpu-7x-cluster` module settings to a full image reference with a tag or digest (avoid `1.0.1`, which exceeds the daemon's `256Mi` memory limit during continuous profiling):
+
+```yaml
+ml_diagnostics_daemon_image: "us-central1-docker.pkg.dev/<PROJECT_ID>/<REPO>/mldiagnostics-daemon@sha256:<64-hex-digest>"
+```
+
 ## Clean up
 
 To avoid recurring charges for the resources used, clean up the resources provisioned by Cluster Toolkit:
@@ -248,14 +300,14 @@ To avoid recurring charges for the resources used, clean up the resources provis
 #### Example 1: *Single-Node Slice* (The default for this blueprint)
 
 - `tpu_topology`: `2x2x1` (Total chips = 2*2*1 = **4**)
-- `machine_type`: `tpu7x-standard-4t` (Chips per machine = **4**)
+- `compute_machine_type`: `tpu7x-standard-4t` (Chips per machine = **4**)
 - **Calculation**: `4 / 4 = 1`
 - **Correct value**: `static_node_count: 1`
 
 #### Example 2: *Multi-Node Slice*
 
 - `tpu_topology`: `4x4x4` (Total chips = 4*4*4 = **64**)
-- `machine_type`: `tpu7x-standard-4t` (Chips per machine = **4**)
+- `compute_machine_type`: `tpu7x-standard-4t` (Chips per machine = **4**)
 - **Calculation**: `64 / 4 = 16`
 - **Correct value**: `static_node_count: 16`
 
@@ -265,7 +317,7 @@ This example shows how `num_slices` and `static_node_count` work together. The g
 
 - `num_slices`: `3` (We want three independent node pools)
 - `tpu_topology`: `2x2x2` (Each slice will have 2*2*2 = 8 chips)
-- `machine_type`: `tpu7x-standard-4t` (Chips per machine = 4)
+- `compute_machine_type`: `tpu7x-standard-4t` (Chips per machine = 4)
 - **Calculation**: `8 / 4 = 2`
 - **Correct value**: `static_node_count: 2`
 - **Result**: This configuration will create three separate GKE node pools, and each of those node pools will contain two nodes. The total number of TPU nodes created will be `3 * 2 = 6`.

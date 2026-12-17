@@ -12,15 +12,21 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-
 resource "google_cloudbuild_trigger" "pr_go_build_test" {
   # NOTE: make sure that go.mod:go and Makefile:MIN_GOLANG_VERSION match lowest version.
-  for_each = toset(["1.24", "1.26"])
+  for_each = toset(["1.26"])
 
-  name        = "PR-Go-${replace(each.key, ".", "-")}-build-test"
-  description = "Test that the PR builds with Go ${each.key}"
+  name            = "PR-Go-${replace(each.key, ".", "-")}-build-test"
+  description     = "Test that the PR builds with Go ${each.key}"
+  service_account = local.pr_validation_service_account
 
   build {
+    # Required for custom service accounts and GitHub inline check logs.
+    logs_bucket = "gs://${var.project_id}-pr-checks-logs"
+    timeout     = "1200s"
+    options {
+      machine_type = "N1_HIGHCPU_8"
+    }
     step {
       name       = "golang:${each.key}"
       entrypoint = "/bin/bash"
